@@ -62,6 +62,7 @@ TRON:
   npm run trx:relay -- --amount 4 [--recipient T...] [--activate-first] [--dry-run]
   npm run trx:watch -- --recipient T... [--min 0.5] [--interval 250] [--once] [--dry-run]
   npx tsx src/cli.ts trx watch-usdt [--recipient T...] [--min 1] [--fund-trx 7.5] [--dry-run]
+  npx tsx src/cli.ts trx relay-usdt --amount 1.1 --recipient T... [--dry-run]
 `);
 }
 
@@ -217,6 +218,18 @@ async function main() {
         : undefined,
       pollIntervalMs: Number(strFlag(flags, 'interval') ?? '300'),
       maxAttempts: Number(strFlag(flags, 'max-attempts') ?? '2'),
+      dryRun: boolFlag(flags, 'dry-run'),
+    });
+    return;
+  }
+
+  if (chain === 'trx' && action === 'relay-usdt') {
+    const { runTrxRelayUsdt } = await import('./trx/rescue.js');
+    await runTrxRelayUsdt({
+      recipient: strFlag(flags, 'recipient'),
+      tokenAddress: strFlag(flags, 'token'),
+      amountToken: Number(strFlag(flags, 'amount') ?? '1.1'),
+      forceWithoutEnergy: boolFlag(flags, 'force'),
       dryRun: boolFlag(flags, 'dry-run'),
     });
     return;

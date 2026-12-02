@@ -1456,3 +1456,270 @@ export async function runTrxWatchUsdt(options: TrxWatchUsdtOptions): Promise<voi
   }
 }
 
+export interface TrxRelayUsdtOptions {
+  recipient?: string;
+  tokenAddress?: string; // default USDT TRC-20 TR7NHqje...
+  amountToken: number; // e.g., 1.1 USDT
+  forceWithoutEnergy?: boolean;
+  dryRun?: boolean;
+}
+
+export async function runTrxRelayUsdt(options: TrxRelayUsdtOptions): Promise<void> {
+  log.title('TRON MAINNET - ZERO-WAIT PIPELINED USDT RELAY (0 TRX KE KORBAN)');
+
+  const sponsorKey = requireEnv('TRX_SPONSOR_PRIVATE_KEY').replace(/^0x/, '').trim();
+  const victimKey = requireEnv('TRX_VICTIM_PRIVATE_KEY').replace(/^0x/, '').trim();
+  const recipient = (options.recipient || requireEnv('TRX_SAFE_RECIPIENT')).trim();
+  const tokenAddr = (
+    options.tokenAddress || optionalEnv('TRX_DEFAULT_TOKEN', DEFAULT_USDT_TRC20)
+  ).trim();
+
+  if (!Number.isFinite(options.amountToken) || options.amountToken <= 0) {
+    throw new Error('Jumlah USDT tidak valid (mis. 1.1).');
+  }
+
+  const primaryHost = optionalEnv('TRX_FULL_HOST', 'https://tron-rpc.publicnode.com');
+  const apiKey = optionalEnv('TRX_TRONGRID_API_KEY');
+  const broadcastNodes = Array.from(
+    new Set([
+      primaryHost,
+      ...parseCsvEnv('TRX_EXTRA_BROADCAST_NODES', DEFAULT_TRON_EXTRA_NODES),
+    ])
+  );
+
+  const sponsorTron = createTronWeb(sponsorKey);
+  const victimTron = createTronWeb(victimKey);
+  const sponsorAddr = sponsorTron.defaultAddress.base58 as string;
+  const victimAddr = victimTron.defaultAddress.base58 as string;
+
+  if (!sponsorTron.isAddress(recipient)) {
+    throw new Error(`Alamat tujuan Tron tidak valid: ${recipient}`);
+  }
+
+  const tokenHex = sponsorTron.address.toHex(tokenAddr);
+  const sponsorHex = sponsorTron.address.toHex(sponsorAddr);
+  const victimHex = victimTron.address.toHex(victimAddr);
+  const recipientHex = sponsorTron.address.toHex(recipient);
+
+  // 1. Audit victim permissions + inspect balances & resources
+  const [
+    victimAcc,
+    victimRes,
+    sponsorBalSun,
+    sponsorRes,
+    sponsorUsdtRaw,
+    victimUsdtRaw,
+    recipUsdtRaw,
+  ] = await Promise.all([
+    victimTron.trx.getAccount(victimAddr),
+    victimTron.trx.getAccountResources(victimAddr),
+    fetchAccountBalanceFast(primaryHost, sponsorHex, apiKey),
+    sponsorTron.trx.getAccountResources(sponsorAddr),
+    fetchTrc20BalanceFast(primaryHost, tokenHex, sponsorHex, apiKey),
+    fetchTrc20BalanceFast(primaryHost, tokenHex, victimHex, apiKey),
+    fetchTrc20BalanceFast(primaryHost, tokenHex, recipientHex, apiKey),
+  ]);
+
+  const audit = auditTronPermissions(victimTron, victimAcc, victimAddr);
+  if (audit.isCompromisedMultiSig) {
+    log.err('BATAL OTOMATIS: Wallet korban terkena MULTI-SIG TAKEOVER!');
+    for (const r of audit.reasons) console.log(`  -> ${r}`);
+    throw new Error('Tidak bisa menjalankan USDT relay pada wallet Multi-Sig Takeover.');
+  }
+
+  const decimals = 6;
+  const sendRaw = BigInt(Math.round(options.amountToken * 10 ** decimals));
+
+  const victimEnergy =
+    Number(victimRes?.EnergyLimit ?? 0) - Number(victimRes?.EnergyUsed ?? 0);
+  const victimBw =
+    Number(victimRes?.freeNetLimit ?? 0) -
+    Number(victimRes?.freeNetUsed ?? 0) +
+    (Number(victimRes?.NetLimit ?? 0) - Number(victimRes?.NetUsed ?? 0));
+
+  const sponsorEnergy =
+    Number(sponsorRes?.EnergyLimit ?? 0) - Number(sponsorRes?.EnergyUsed ?? 0);
+
+  const recipHasUsdt = recipUsdtRaw > 0n;
+  const victimNeedEnergy = recipHasUsdt ? 64_500 : 130_500;
+  const sponsorNeedEnergy = victimUsdtRaw > 0n ? 64_500 : 130_500;
+
+  console.log(`Sponsor Wallet    : ${sponsorAddr} (TRX: ${(Math.max(0, sponsorBalSun) / 1e6).toFixed(4)}, USDT: ${(Number(sponsorUsdtRaw) / 1e6).toFixed(4)}, Energy: ${sponsorEnergy})`);
+  console.log(`Victim Wallet     : ${victimAddr} (USDT: ${(Number(victimUsdtRaw) / 1e6).toFixed(4)}, Energy: ${victimEnergy}, BW: ${victimBw})`);
+  console.log(`Tujuan Wajib      : ${recipient} (${recipHasUsdt ? 'punya USDT -> butuh 65k Energy' : '0 USDT -> butuh 131k Energy'})`);
+  console.log(`Jumlah Relay USDT : ${options.amountToken} USDT (raw=${sendRaw})`);
+
+  if (sponsorUsdtRaw < sendRaw) {
+    throw new Error(
+      `Saldo USDT Sponsor kurang! Punya ${(Number(sponsorUsdtRaw) / 1e6).toFixed(4)} USDT, butuh ${options.amountToken} USDT.`
+    );
+  }
+  if (sponsorEnergy < sponsorNeedEnergy && sponsorBalSun < 14_000_000) {
+    log.warn(
+      `Sponsor punya Energy=${sponsorEnergy} (butuh ${sponsorNeedEnergy} untuk Tx#1). Pastikan Sponsor punya minimal ~14 TRX (atau sewa Energy ke Sponsor juga) agar Tx#1 tidak OUT_OF_ENERGY!`
+    );
+  }
+  if (victimBw < 346) {
+    log.warn(
+      `Bandwidth Victim hanya ${victimBw} (< 346 byte). Jika saldo TRX Victim = 0, delegasikan/sewa juga sedikit Bandwidth (min 350) agar Tx#2 tidak gagal Out of Bandwidth!`
+    );
+  }
+  if (victimEnergy < victimNeedEnergy) {
+    const msg = `Energy di wallet Victim (${victimEnergy}) masih kurang dari kebutuhan (${victimNeedEnergy})! Sewa dulu ${recipHasUsdt ? '65.000' : '131.000'} Energy ke ${victimAddr} SEBELUM tembak live.`;
+    if (!options.dryRun && !options.forceWithoutEnergy) {
+      throw new Error(msg);
+    }
+    log.warn(msg);
+  } else {
+    log.ok(`Energy di wallet Victim MENCUKUPI (${victimEnergy} >= ${victimNeedEnergy})!`);
+  }
+
+  // 2. Pre-warm TLS/TCP connections & grab hot TaPoS
+  log.info(`Pre-warming koneksi TLS/TCP ke ${broadcastNodes.length} node...`);
+  let cachedTapos = await fetchNowBlockTaPoS(primaryHost, apiKey);
+  await Promise.all(
+    broadcastNodes.map(async (host) => {
+      const t0 = Date.now();
+      try {
+        const b = await fetchNowBlockTaPoS(host, apiKey);
+        console.log(`   -> [WARM] ${host} (${Date.now() - t0}ms, blk=#${b.blockNumber})`);
+      } catch (e: any) {
+        console.log(`   -> [WARN] ${host} (${Date.now() - t0}ms: ${e?.message ?? e})`);
+      }
+    })
+  );
+
+  // 3. Build & sign BOTH Tx #1 (Sponsor -> Victim USDT) AND Tx #2 (Victim -> Recipient USDT) 100% OFFLINE!
+  const now = Date.now();
+  const [tx1Signed, tx2Signed] = await Promise.all([
+    buildOfflineSignedTrc20Transfer({
+      tronWeb: sponsorTron,
+      fromPrivateKey: sponsorKey,
+      fromBase58: sponsorAddr,
+      tokenBase58: tokenAddr,
+      toBase58: victimAddr,
+      amountRaw: sendRaw,
+      feeLimitSun: 25_000_000,
+      refBlockBytes: cachedTapos.refBlockBytes,
+      refBlockHash: cachedTapos.refBlockHash,
+      timestamp: now,
+      expiration: now + 60_000,
+    }),
+    buildOfflineSignedTrc20Transfer({
+      tronWeb: victimTron,
+      fromPrivateKey: victimKey,
+      fromBase58: victimAddr,
+      tokenBase58: tokenAddr,
+      toBase58: recipient,
+      amountRaw: sendRaw,
+      feeLimitSun: 20_000_000,
+      refBlockBytes: cachedTapos.refBlockBytes,
+      refBlockHash: cachedTapos.refBlockHash,
+      timestamp: now + 1,
+      expiration: now + 60_000,
+    }),
+  ]);
+
+  console.log('\n--- PRE-SIGNED USDT RELAY READY ---');
+  console.log(`  Tx #1 (Sponsor -> Victim ${options.amountToken} USDT) : ${tx1Signed.txID}`);
+  console.log(`  Tx #2 (Victim -> Tujuan  ${options.amountToken} USDT) : ${tx2Signed.txID}`);
+  console.log(`  Nodes : ${broadcastNodes.join(' + ')}`);
+
+  if (options.dryRun) {
+    log.ok('Mode DRY-RUN selesai! Kedua transaksi USDT valid (txCheck=true). Tidak ada yang dikirim.');
+    return;
+  }
+
+  // 4. ZERO-WAIT PIPELINED LAUNCH!
+  const tx1Body = JSON.stringify(tx1Signed);
+  const tx2Body = JSON.stringify(tx2Signed);
+
+  log.info(
+    `ZERO-WAIT LAUNCH USDT ke ${broadcastNodes.length} node: Tx #1 @ T=0ms, 14 gelombang Tx #2 mulai T=5ms...`
+  );
+
+  const start = Date.now();
+  let tx2Accepted = false;
+  let lastReject = '';
+  let totalShots = 0;
+
+  const tx1Promise = Promise.all(
+    broadcastNodes.map((h) => broadcastRawBodyToNode(h, tx1Body, apiKey))
+  );
+
+  const delays = [5, 15, 25, 40, 60, 85, 115, 150, 190, 240, 300, 380, 480, 600];
+  const wave1 = delays.map(async (d) => {
+    await sleep(d);
+    if (tx2Accepted) return;
+    totalShots++;
+    const shotNo = totalShots;
+    const resList = await Promise.all(
+      broadcastNodes.map((h) => broadcastRawBodyToNode(h, tx2Body, apiKey))
+    );
+    const hit = resList.find((r) => r.ok || r.code === 'DUP_TRANSACTION_ERROR');
+    if (hit && !tx2Accepted) {
+      tx2Accepted = true;
+      log.ok(
+        `Tx #2 USDT DITERIMA NODE! Wave1 shot #${shotNo} (delay=${d}ms, +${Date.now() - start}ms) di ${hit.host}`
+      );
+    } else if (!tx2Accepted) {
+      lastReject = resList.map((r) => r.message || r.code).join(' | ');
+    }
+  });
+
+  const [tx1Results] = await Promise.all([tx1Promise, Promise.all(wave1)]);
+  const tx1Best = tx1Results.find((r) => r.ok || r.code === 'DUP_TRANSACTION_ERROR');
+  if (!tx1Best) {
+    throw new Error(`Tx #1 USDT ditolak semua node: ${JSON.stringify(tx1Results)}`);
+  }
+  log.ok(`Tx #1 USDT diterima (${tx1Best.host}, RTT=${tx1Best.elapsedMs}ms).`);
+
+  // Wave 2 fallback up to 6s
+  while (!tx2Accepted && Date.now() - start < 6000) {
+    totalShots++;
+    const resList = await Promise.all(
+      broadcastNodes.map((h) => broadcastRawBodyToNode(h, tx2Body, apiKey))
+    );
+    const hit = resList.find((r) => r.ok || r.code === 'DUP_TRANSACTION_ERROR');
+    if (hit) {
+      tx2Accepted = true;
+      log.ok(`Tx #2 USDT DITERIMA NODE di Wave2 (#${totalShots}, +${Date.now() - start}ms) di ${hit.host}`);
+      break;
+    }
+    lastReject = resList.map((r) => r.message || r.code).join(' | ');
+    await sleep(150);
+  }
+
+  if (!tx2Accepted) {
+    log.err(`Tx #2 belum diterima setelah ${totalShots} tembakan (${lastReject}).`);
+  }
+
+  log.info('Menunggu 6 detik untuk verifikasi hasil on-chain...');
+  await sleep(6000);
+
+  const checkHost = broadcastNodes[0];
+  const fetchInfo = async (txid: string) =>
+    fetch(`${checkHost.replace(/\/$/, '')}/wallet/gettransactioninfobyid`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: txid }),
+    })
+      .then((r) => r.json() as any)
+      .catch(() => null);
+
+  const [info1, info2] = await Promise.all([
+    fetchInfo(tx1Signed.txID),
+    fetchInfo(tx2Signed.txID),
+  ]);
+
+  console.log('\n--- HASIL ON-CHAIN ---');
+  console.log(`  Tx #1: https://tronscan.org/#/transaction/${tx1Signed.txID} (${info1?.receipt?.result ?? 'PENDING'})`);
+  console.log(`  Tx #2: https://tronscan.org/#/transaction/${tx2Signed.txID} (${info2?.receipt?.result ?? 'NOT FOUND / CHECK'})`);
+
+  if (info2?.receipt?.result === 'SUCCESS') {
+    log.ok(`BERHASIL!! ${options.amountToken} USDT sukses terkirim dari ${victimAddr} ke ${recipient}!`);
+  } else {
+    log.warn('Cek link TronScan di atas untuk melihat status akhir Tx #2.');
+  }
+}
+

@@ -1,5 +1,5 @@
 import type { EthRescueMode } from './eth/rescue.js';
-import { log } from './utils/config.js';
+import { applyChainEnvOverrides, log, optionalEnv } from './utils/config.js';
 
 function parseArgs(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -63,7 +63,62 @@ TRON:
   npm run trx:watch -- --recipient T... [--min 0.5] [--interval 250] [--once] [--dry-run]
   npx tsx src/cli.ts trx watch-usdt [--recipient T...] [--min 1] [--fund-trx 7.5] [--dry-run]
   npx tsx src/cli.ts trx relay-usdt --amount 1.1 --recipient T... [--dry-run]
+
+MULTI-WALLET / MULTI-ENV (opsional di semua perintah):
+  npx tsx src/cli.ts env check [--env .env.lain]
+  ... --env .env.taked
+  ... --victim-profile TAKED --sponsor-profile TSVKY
 `);
+}
+
+async function checkAllEnvConfig() {
+  log.title('CEK KONFIGURASI .ENV SEMUA CHAIN (ETH + SOL + TRX)');
+
+  const { privateKeyToAccount } = await import('viem/accounts');
+  const { normalizeHexKey } = await import('./utils/config.js');
+  const { parseSolKeypair } = await import('./sol/rescue.js');
+  const { TronWeb } = await import('tronweb');
+
+  const safePub = (chain: 'ETH' | 'SOL' | 'TRX', raw: string): string => {
+    const val = raw.trim();
+    if (!val) return '(kosong)';
+    try {
+      if (chain === 'ETH') {
+        return privateKeyToAccount(normalizeHexKey(val, 'ETH')).address;
+      }
+      if (chain === 'SOL') {
+        return parseSolKeypair(val, 'SOL').publicKey.toBase58();
+      }
+      const clean = val.replace(/^0x/i, '');
+      return String(TronWeb.address.fromPrivateKey(clean));
+    } catch (e: any) {
+      return `INVALID (${e?.message ?? e})`;
+    }
+  };
+
+  for (const chain of ['ETH', 'SOL', 'TRX'] as const) {
+    console.log(`\n[${chain}]`);
+    console.log(`  Sponsor (default)   : ${safePub(chain, optionalEnv(`${chain}_SPONSOR_PRIVATE_KEY`))}`);
+    console.log(`  Victim  (default)   : ${safePub(chain, optionalEnv(`${chain}_VICTIM_PRIVATE_KEY`))}`);
+    console.log(`  Safe Recipient      : ${optionalEnv(`${chain}_SAFE_RECIPIENT`) || '(kosong)'}`);
+    if (chain === 'TRX') {
+      console.log(`  Full Host           : ${optionalEnv('TRX_FULL_HOST', 'https://tron-rpc.publicnode.com')}`);
+      console.log(`  Trongrid API Key    : ${optionalEnv('TRX_TRONGRID_API_KEY') ? 'TERISI' : '(kosong)'}`);
+    }
+
+    const extraKeys = Object.keys(process.env)
+      .filter(
+        (k) =>
+          (k.startsWith(`${chain}_VICTIM_PRIVATE_KEY_`) ||
+            k.startsWith(`${chain}_SPONSOR_PRIVATE_KEY_`)) &&
+          process.env[k]?.trim()
+      )
+      .sort();
+
+    for (const k of extraKeys) {
+      console.log(`  Profil ${k}: ${safePub(chain, process.env[k] ?? '')}`);
+    }
+  }
 }
 
 async function main() {
@@ -73,6 +128,27 @@ async function main() {
   if (!chain || !action || boolFlag(flags, 'help')) {
     printHelp();
     return;
+  }
+
+  const envOpts = {
+    envFile: strFlag(flags, 'env'),
+    victimProfile: strFlag(flags, 'victim-profile'),
+    sponsorProfile: strFlag(flags, 'sponsor-profile'),
+    victimKey: strFlag(flags, 'victim-key'),
+    sponsorKey: strFlag(flags, 'sponsor-key'),
+  };
+
+  if (chain === 'env' && action === 'check') {
+    if (envOpts.envFile) {
+      const { loadEnvFile } = await import('./utils/config.js');
+      loadEnvFile(envOpts.envFile);
+    }
+    await checkAllEnvConfig();
+    return;
+  }
+
+  if (chain === 'eth' || chain === 'sol' || chain === 'trx') {
+    applyChainEnvOverrides(chain, envOpts);
   }
 
   if (chain === 'eth' && action === 'check') {

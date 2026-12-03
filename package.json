@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts",
+    "env:check": "tsx src/cli.ts env check",
     "eth:check": "tsx src/cli.ts eth check",
     "eth:rescue": "tsx src/cli.ts eth rescue",
     "sol:check": "tsx src/cli.ts sol check",

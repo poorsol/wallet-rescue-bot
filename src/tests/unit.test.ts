@@ -7,6 +7,7 @@ import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import bs58 from 'bs58';
 import { TronWeb } from 'tronweb';
 import {
+  applyChainEnvOverrides,
   computeExactFundingWei,
   parseEip7702Delegation,
 } from '../utils/config.js';
@@ -207,6 +208,17 @@ async function runTests() {
   });
   assert.ok(typeof signedTrc20.txID === 'string' && signedTrc20.txID.length === 64);
   assert.equal(signedTrc20.raw_data.fee_limit, 20_000_000);
+  console.log('   PASS');
+
+  console.log('10. Testing multi-wallet .env profile overrides (--victim-profile / --sponsor-profile)...');
+  process.env.TRX_VICTIM_PRIVATE_KEY_TAKED = victimTrx.privateKey;
+  process.env.TRX_SPONSOR_PRIVATE_KEY_TSVKY = attackerTrx.privateKey;
+  applyChainEnvOverrides('trx', {
+    victimProfile: 'taked',
+    sponsorProfile: 'tsvky',
+  });
+  assert.equal(process.env.TRX_VICTIM_PRIVATE_KEY, victimTrx.privateKey);
+  assert.equal(process.env.TRX_SPONSOR_PRIVATE_KEY, attackerTrx.privateKey);
   console.log('   PASS');
 
   console.log('\nALL UNIT TESTS PASSED!');

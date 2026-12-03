@@ -1,4 +1,7 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
 import type { Address, Hex } from 'viem';
 
 export const COLORS = {
@@ -63,6 +66,67 @@ export function parseCsvEnv(key: string, defaults: string[]): string[] {
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function loadEnvFile(envPath: string): string {
+  const resolved = path.resolve(process.cwd(), envPath.trim());
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`File env tidak ditemukan: ${resolved}`);
+  }
+  const result = dotenv.config({ path: resolved, override: true });
+  if (result.error) {
+    throw new Error(`Gagal membaca ${resolved}: ${result.error.message}`);
+  }
+  return resolved;
+}
+
+export function applyChainEnvOverrides(
+  chain: 'eth' | 'sol' | 'trx',
+  opts: {
+    envFile?: string;
+    victimProfile?: string;
+    sponsorProfile?: string;
+    victimKey?: string;
+    sponsorKey?: string;
+  }
+): void {
+  if (opts.envFile) {
+    const loaded = loadEnvFile(opts.envFile);
+    log.info(`Memakai file env: ${path.basename(loaded)}`);
+  }
+
+  const prefix = chain.toUpperCase();
+
+  const resolveProfile = (role: 'VICTIM' | 'SPONSOR', profileName: string) => {
+    const baseKey = `${prefix}_${role}_PRIVATE_KEY`;
+    const exactKey = `${baseKey}_${profileName.trim()}`;
+    const upperKey = `${baseKey}_${profileName.trim().toUpperCase()}`;
+    const val = (process.env[exactKey] ?? process.env[upperKey] ?? '').trim();
+    if (!val) {
+      const available = Object.keys(process.env)
+        .filter((k) => k.startsWith(`${baseKey}_`) && process.env[k]?.trim())
+        .map((k) => k.slice(baseKey.length + 1));
+      throw new Error(
+        `Profil "${profileName}" (${upperKey}) tidak ditemukan/kosong di .env.${
+          available.length > 0
+            ? ` Profil tersedia: ${available.join(', ')}`
+            : ` Tambahkan ${upperKey}=... di .env.`
+        }`
+      );
+    }
+    process.env[baseKey] = val;
+    log.info(`Pakai profil ${role.toLowerCase()} ${prefix}: ${profileName.toUpperCase()}`);
+  };
+
+  if (opts.victimProfile) resolveProfile('VICTIM', opts.victimProfile);
+  if (opts.sponsorProfile) resolveProfile('SPONSOR', opts.sponsorProfile);
+
+  if (opts.victimKey) {
+    process.env[`${prefix}_VICTIM_PRIVATE_KEY`] = opts.victimKey.trim();
+  }
+  if (opts.sponsorKey) {
+    process.env[`${prefix}_SPONSOR_PRIVATE_KEY`] = opts.sponsorKey.trim();
+  }
 }
 
 export function parseEip7702Delegation(bytecode: Hex | undefined): Address | null {
